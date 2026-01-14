@@ -1,0 +1,79 @@
+CREATE OR REPLACE PROCEDURE dlz.usp_dl_t_3months_draft_delivery_plan(file_path string, file_name string)
+RETURNS VARIANT
+LANGUAGE PYTHON
+COMMENT = 'CNV_DLZ_01016'
+RUNTIME_VERSION = '3.8'
+PACKAGES = ('snowflake-snowpark-python', 'pandas', 'openpyxl')
+HANDLER = 'main'
+AS
+$$
+from snowflake.snowpark.files import SnowflakeFile
+from openpyxl import load_workbook
+import pandas as pd
+import json
+from datetime import datetime
+def main(session, file_path, file_name):
+    try:
+        with SnowflakeFile.open(file_path, 'rb') as f:
+            workbook = load_workbook(f,data_only=True)
+            sheet = workbook["3ヶ月間"]
+            all_data = []
+            for row in sheet.iter_rows(values_only=True):
+                all_data.append(row)
+            df1 = pd.DataFrame(all_data)
+            df=df1.copy()          
+            df1= df1.iloc[6:7]     
+            first_row = df1.iloc[0]
+            first_column_value = first_row[2]
+            date_range = first_column_value.split('～')
+            start_date = date_range[0].split('】')[1].strip()
+            input_date_obj = datetime.strptime(start_date, "%Y/%m/%d")
+            formatted_date = input_date_obj.strftime("%Y/%m/%d")
+            end_date = date_range[1].strip()
+            end_date_obj = datetime.strptime(end_date, "%Y/%m/%d")
+            formatted_end_date = end_date_obj.strftime("%Y/%m/%d")
+            date_dict = {
+                "from_date": formatted_date,
+                "to_date": formatted_end_date,
+            }
+            df = df.iloc[10:-6]
+            df = df.dropna(axis=1, how='all')
+            df.columns = [   
+              "date",
+              "lng_ship_name",
+              "delv_quantity_value",
+              "lbv_loading_date"
+            ]           
+            df['date'] = pd.to_datetime(df['date']).dt.strftime('%Y/%m/%d')
+            df['lbv_loading_date'] = pd.to_datetime(df['lbv_loading_date']).dt.strftime('%Y/%m/%d')
+            df = df.applymap(lambda x: 'null' if x is None else x)
+            df = df.fillna('null') 
+            json_data = df.to_json(orient='records', date_format='iso')
+            json_dict = json.loads(json_data)
+            for record in json_dict:
+                record.update(date_dict) 
+            for item in json_dict:
+                for key, value in item.items():
+                    if isinstance(value, (float, int)) and not isinstance(value, bool):
+                        item[key] = "{:.8f}".format(float(value))
+            parsed_str = [{key: str(value) for key, value in entry.items()} for entry in json_dict]          
+            nbr_row = session.sql("SELECT COUNT(*) AS row_count FROM dl_t_3months_draft_delivery_plan").collect()        
+            count_value = nbr_row[0][0] if nbr_row else 0           
+            table_result = pd.DataFrame()                     
+            table_result['ID'] = [count_value + 1]
+            table_result['FILE_NAME'] = [file_name]
+            table_result['SHEET_NAME'] = ['3ヶ月間']
+            table_result['JSON_DATA_VALUE'] = [parsed_str]
+            table_result['DATA_IMPORTED_DATETIME'] = [pd.Timestamp.now().strftime('%Y-%m-%d %H:%M:%S.%f')]
+            table_result['CREATE_AT'] = [pd.Timestamp.now().strftime('%Y-%m-%d %H:%M:%S.%f')]
+            table_result['UPDATE_AT'] = [pd.NaT]
+            table_result['PROCESS_AT'] = [pd.Timestamp.now().strftime('%Y-%m-%d %H:%M:%S.%f')]
+            table_result['PROCESS_ID'] = ["CNV_DLZ_01016"]      
+            df_fin = session.create_dataframe(table_result)
+            table_result['UPDATE_AT'] = pd.to_datetime(table_result['UPDATE_AT'])
+            df_fin.write.mode("append").save_as_table("dl_t_3months_draft_delivery_plan")
+            
+            return "dl_t_3months_draft_delivery_plan";
+    except Exception as e:
+        return str(e)
+$$;
